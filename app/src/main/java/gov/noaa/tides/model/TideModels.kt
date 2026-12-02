@@ -7,19 +7,38 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.abs
 
+/** Where a location's tide data comes from. */
+enum class StationSource {
+    /** A NOAA CO-OPS tide station (US coasts and territories). */
+    NOAA,
+
+    /** Any coastal place worldwide, using Open-Meteo's modeled sea level. */
+    GLOBAL;
+
+    companion object {
+        fun fromKey(key: String?): StationSource =
+            entries.firstOrNull { it.name.equals(key, ignoreCase = true) } ?: NOAA
+    }
+}
+
 data class Station(
     val id: String,
     val name: String,
     val state: String = "",
     val lat: Double? = null,
-    val lng: Double? = null
+    val lng: Double? = null,
+    val source: StationSource = StationSource.NOAA,
+    /** IANA time zone for GLOBAL places, e.g. "Europe/London". */
+    val timeZone: String? = null
 ) {
+    val isGlobal: Boolean get() = source == StationSource.GLOBAL
+
     fun formatLabel(): String {
         val displayName = name.ifBlank { id.ifBlank { "Unknown station" } }
         return buildList {
             add(displayName)
             if (state.isNotBlank()) add(state)
-            if (id.isNotBlank()) add(id)
+            if (id.isNotBlank() && !isGlobal) add(id)
         }.joinToString(" · ")
     }
 }
@@ -46,9 +65,26 @@ data class DaySummary(
     val max: TidePoint?
 )
 
+/** Where a water temperature reading came from. */
+enum class WaterTempSource(val label: String) {
+    NOAA_SENSOR("NOAA sensor"),
+    MODEL("Satellite model")
+}
+
+data class WaterTemperature(
+    val fahrenheit: Double,
+    val observedAt: LocalDateTime?,
+    val source: WaterTempSource
+) {
+    val celsius: Double get() = (fahrenheit - 32.0) * 5.0 / 9.0
+}
+
 data class StationData(
     val station: Station,
     val generatedAt: LocalDateTime,
+    /** Vertical reference for the heights: "MLLW" for NOAA, "MSL" for global places. */
+    val datum: String = "MLLW",
+    val waterTemperature: WaterTemperature? = null,
     val hourly: List<TidePoint>,
     val events: List<TidePoint>,
     val days: List<DaySummary>,
@@ -67,6 +103,27 @@ object TideFormatters {
 
     fun formatHeight(value: Double?): String =
         if (value == null) "--" else String.format(Locale.US, "%.2f ft", value)
+
+    fun formatWaterTemp(value: WaterTemperature?): String =
+        if (value == null) "--" else String.format(Locale.US, "%.1f°F", value.fahrenheit)
+
+    /** Second line under the water temp, e.g. "11.2°C · NOAA sensor, 8:00 PM". */
+    fun formatWaterTempCaption(value: WaterTemperature?): String {
+        if (value == null) return "Not available here"
+        val celsius = String.format(Locale.US, "%.1f°C", value.celsius)
+        val time = if (value.source == WaterTempSource.NOAA_SENSOR && value.observedAt != null) {
+            ", " + value.observedAt.format(clockFormatter)
+        } else {
+            ""
+        }
+        return "$celsius · ${value.source.label}$time"
+    }
+
+    fun formatDatum(datum: String): String = when (datum.uppercase(Locale.US)) {
+        "MLLW" -> "Above mean lower low water"
+        "MSL" -> "Vs. mean sea level (model)"
+        else -> datum
+    }
 
     fun formatClock(value: LocalDateTime): String =
         value.format(clockFormatter)
@@ -173,4 +230,67 @@ object TideDomainLogic {
 
     fun findClosestPoint(points: List<TidePoint>, referenceTime: LocalDateTime): TidePoint? =
         points.minByOrNull { abs(Duration.between(it.time, referenceTime).seconds) }
+
+    /**
+     * Finds high and low tides in an evenly spaced series (like Open-Meteo's hourly sea level),
+     * which doesn't come with hi/lo events the way NOAA does. Each turning point is refined with
+     * a parabola through its two neighbors, so the time and height land between the hourly samples.
+     */
+    fun findExtrema(points: List<TidePoint>, minRange: Double = 0.1): List<TidePoint> {
+        if (points.size < 3) return emptyList()
+
+        data class Turn(val start: Int, val end: Int, val kind: String) {
+            fun value(points: List<TidePoint>) = points[start].value
+        }
+
+        val turns = mutableListOf<Turn>()
+        var i = 1
+        while (i < points.size - 1) {
+            val prev = points[i - 1].value
+            val cur = points[i].value
+            // Skip over flat stretches so a plateau counts as one turning point.
+            var j = i
+            while (j < points.size - 1 && points[j + 1].value == cur) j++
+            if (j >= points.size - 1) break
+            val next = points[j + 1].value
+            when {
+                cur > prev && cur > next -> turns.add(Turn(i, j, "H"))
+                cur < prev && cur < next -> turns.add(Turn(i, j, "L"))
+            }
+            i = j + 1
+        }
+
+        // Drop tiny wiggles (model noise or slack water) that aren't real tides. A wiggle shows up as a
+        // high and low only a hair apart, so both of them go. This runs on the raw samples, before the
+        // curve fit, so the fit can't make a wiggle look bigger than it is.
+        val cleaned = mutableListOf<Turn>()
+        for (turn in turns) {
+            val last = cleaned.lastOrNull()
+            if (last != null && abs(turn.value(points) - last.value(points)) < minRange) {
+                cleaned.removeAt(cleaned.lastIndex)
+                continue
+            }
+            cleaned.add(turn)
+        }
+        return cleaned.map { refine(points, it.start, it.end, it.kind) }
+    }
+
+    private fun refine(points: List<TidePoint>, start: Int, end: Int, kind: String): TidePoint {
+        if (start != end) {
+            val mid = points[start].time.plusSeconds(
+                Duration.between(points[start].time, points[end].time).seconds / 2
+            )
+            return TidePoint(time = mid, value = points[start].value, kind = kind)
+        }
+        val y0 = points[start - 1].value
+        val y1 = points[start].value
+        val y2 = points[start + 1].value
+        val denom = y0 - 2 * y1 + y2
+        if (denom == 0.0) return points[start].copy(kind = kind)
+        val offset = (0.5 * (y0 - y2) / denom).coerceIn(-0.5, 0.5)
+        val stepSeconds = Duration.between(points[start].time, points[start + 1].time).seconds
+        val peakValue = y1 - 0.25 * (y0 - y2) * offset
+        val peakTime = points[start].time.plusSeconds((offset * stepSeconds).toLong())
+        return TidePoint(time = peakTime, value = peakValue, kind = kind)
+    }
 }

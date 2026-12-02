@@ -3,12 +3,16 @@ package gov.noaa.tides.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import gov.noaa.tides.data.NoOceanDataException
 import gov.noaa.tides.data.NoaaApiService
+import gov.noaa.tides.data.OpenMeteoService
 import gov.noaa.tides.data.RecentStationsStore
 import gov.noaa.tides.data.TideRepository
 import gov.noaa.tides.model.Station
 import gov.noaa.tides.model.StationData
 import gov.noaa.tides.model.TideDomainLogic
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,6 +27,9 @@ data class TideUiState(
     val visibleStations: List<Station> = emptyList(),
     val searchQuery: String = "",
     val noSearchMatches: Boolean = false,
+    val worldwideResults: List<Station> = emptyList(),
+    val isSearchingWorldwide: Boolean = false,
+    val worldwideSearchFailed: Boolean = false,
     val selectedStation: Station? = null,
     val stationData: StationData? = null,
     val errorMessage: String? = null
@@ -32,11 +39,15 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = TideRepository(
         apiService = NoaaApiService(),
+        openMeteoService = OpenMeteoService(),
         recentStationsStore = RecentStationsStore(application.applicationContext)
     )
 
     private val _uiState = MutableStateFlow(TideUiState())
     val uiState: StateFlow<TideUiState> = _uiState.asStateFlow()
+
+    private var worldwideSearchJob: Job? = null
+    private var dataJob: Job? = null
 
     init {
         initialize()
@@ -110,8 +121,38 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
             state.copy(
                 searchQuery = query,
                 visibleStations = visible,
-                noSearchMatches = noMatches
+                noSearchMatches = noMatches,
+                worldwideResults = if (query.trim().length < MIN_WORLDWIDE_QUERY) emptyList() else state.worldwideResults,
+                worldwideSearchFailed = false
             )
+        }
+        searchWorldwide(query)
+    }
+
+    /** Looks up places worldwide by name, waiting for a pause in typing so we don't hit the API per keystroke. */
+    private fun searchWorldwide(query: String) {
+        worldwideSearchJob?.cancel()
+        val trimmed = query.trim()
+        if (trimmed.length < MIN_WORLDWIDE_QUERY) {
+            _uiState.update { it.copy(isSearchingWorldwide = false) }
+            return
+        }
+        worldwideSearchJob = viewModelScope.launch {
+            delay(400)
+            _uiState.update { it.copy(isSearchingWorldwide = true, worldwideSearchFailed = false) }
+            try {
+                val places = repository.searchWorldwide(trimmed)
+                _uiState.update {
+                    it.copy(
+                        isSearchingWorldwide = false,
+                        worldwideResults = places
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(isSearchingWorldwide = false, worldwideSearchFailed = true) }
+            }
         }
     }
 
@@ -144,22 +185,34 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun fetchStationPredictions(station: Station, forceRefresh: Boolean) {
-        viewModelScope.launch {
+        // A newer selection wins, so a slow response for the old place can't overwrite it.
+        dataJob?.cancel()
+        dataJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingData = true, errorMessage = null) }
             try {
-                val data = repository.loadStationData(station.id, forceRefresh = forceRefresh)
+                val data = repository.loadStationData(station, forceRefresh = forceRefresh)
                 _uiState.update {
                     it.copy(
                         isLoadingData = false,
-                        stationData = data.copy(station = station),
+                        stationData = data,
                         errorMessage = null
                     )
                 }
-            } catch (e: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: NoOceanDataException) {
                 _uiState.update {
                     it.copy(
                         isLoadingData = false,
-                        errorMessage = "Failed to load predictions for ${station.name} (${station.id}). Please try again."
+                        errorMessage = "No ocean tide data near ${station.name}. It may be too far inland. Try the nearest coastal town."
+                    )
+                }
+            } catch (e: Exception) {
+                val label = if (station.isGlobal) station.formatLabel() else "${station.name} (${station.id})"
+                _uiState.update {
+                    it.copy(
+                        isLoadingData = false,
+                        errorMessage = "Failed to load tides for $label. Please try again."
                     )
                 }
             }
@@ -182,5 +235,9 @@ class TideViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             matches to false
         }
+    }
+
+    private companion object {
+        const val MIN_WORLDWIDE_QUERY = 3
     }
 }

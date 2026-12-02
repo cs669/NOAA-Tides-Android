@@ -4,11 +4,17 @@ import gov.noaa.tides.model.Station
 import gov.noaa.tides.model.TideDomainLogic
 import gov.noaa.tides.model.TideFormatters
 import gov.noaa.tides.model.TidePoint
+import gov.noaa.tides.model.WaterTempSource
+import gov.noaa.tides.model.WaterTemperature
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
 import java.time.LocalDateTime
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
 
 class TideLogicTest {
 
@@ -52,5 +58,69 @@ class TideLogicTest {
         assertNotNull(summary.max)
         assertEquals("0.40 ft", TideFormatters.formatHeight(summary.min?.value))
         assertEquals("5.80 ft", TideFormatters.formatHeight(summary.max?.value))
+    }
+
+    @Test
+    fun findExtrema_findsHighsAndLowsInHourlySeries() {
+        // Semidiurnal tide: 12.42 hour period, 3 ft amplitude, high at t = 2h.
+        val start = LocalDateTime.of(2026, 12, 2, 0, 0)
+        val period = 12.42
+        val hourly = (0 until 48).map { h ->
+            TidePoint(time = start.plusHours(h.toLong()), value = 3.0 * cos(2 * PI * (h - 2.0) / period))
+        }
+
+        val extrema = TideDomainLogic.findExtrema(hourly)
+
+        // 48 hours of a 12.42 hour tide has about 7 turning points inside the window.
+        assertTrue("expected 7 or 8, got ${extrema.size}", extrema.size in 7..8)
+        val kinds = extrema.map { it.kind }
+        for (i in 1 until kinds.size) {
+            assertTrue("highs and lows should alternate", kinds[i] != kinds[i - 1])
+        }
+        val firstHigh = extrema.first { it.kind == "H" }
+        assertEquals(start.plusHours(2), firstHigh.time)
+        assertEquals(3.0, firstHigh.value, 0.01)
+        val firstLow = extrema.first { it.kind == "L" }
+        // Low lands between samples at 2 + 6.21 = 8.21 h, and interpolation should get within 10 minutes.
+        val expectedLow = start.plusMinutes((8.21 * 60).toLong())
+        assertTrue(abs(java.time.Duration.between(expectedLow, firstLow.time).toMinutes()) <= 10)
+        assertEquals(-3.0, firstLow.value, 0.1)
+    }
+
+    @Test
+    fun findExtrema_ignoresTinyWiggles() {
+        val start = LocalDateTime.of(2026, 12, 2, 0, 0)
+        val values = listOf(0.0, 1.0, 2.0, 1.98, 2.01, 1.0, 0.0, -1.0, 0.0)
+        val points = values.mapIndexed { i, v -> TidePoint(start.plusHours(i.toLong()), v) }
+
+        val extrema = TideDomainLogic.findExtrema(points)
+
+        assertEquals(listOf("H", "L"), extrema.map { it.kind })
+    }
+
+    @Test
+    fun waterTemperature_formatsBothUnitsAndSource() {
+        val reading = WaterTemperature(
+            fahrenheit = 52.2,
+            observedAt = LocalDateTime.of(2026, 12, 1, 20, 0),
+            source = WaterTempSource.NOAA_SENSOR
+        )
+        assertEquals("52.2°F", TideFormatters.formatWaterTemp(reading))
+        assertEquals("11.2°C · NOAA sensor, 8:00 PM", TideFormatters.formatWaterTempCaption(reading))
+        assertEquals("--", TideFormatters.formatWaterTemp(null))
+
+        val modeled = reading.copy(source = WaterTempSource.MODEL)
+        assertEquals("11.2°C · Satellite model", TideFormatters.formatWaterTempCaption(modeled))
+    }
+
+    @Test
+    fun globalStation_labelLeavesOutSyntheticId() {
+        val place = Station(
+            id = "geo:50.828,-0.139",
+            name = "Brighton",
+            state = "England, United Kingdom",
+            source = gov.noaa.tides.model.StationSource.GLOBAL
+        )
+        assertEquals("Brighton · England, United Kingdom", place.formatLabel())
     }
 }

@@ -62,6 +62,7 @@ import gov.noaa.tides.model.DaySummary
 import gov.noaa.tides.model.Station
 import gov.noaa.tides.model.StationData
 import gov.noaa.tides.model.TideFormatters
+import gov.noaa.tides.model.WaterTempSource
 import gov.noaa.tides.ui.components.WeeklyTideChart
 import gov.noaa.tides.ui.theme.CardBorder
 import gov.noaa.tides.ui.theme.CardSurface
@@ -161,7 +162,7 @@ fun TideDashboardScreen(
                 }
 
                 item {
-                    FooterAttribution(station = data.station)
+                    FooterAttribution(data = data)
                 }
             }
         }
@@ -177,6 +178,9 @@ fun TideDashboardScreen(
                 StationSearchSheetContent(
                     searchQuery = uiState.searchQuery,
                     visibleStations = uiState.visibleStations,
+                    worldwideResults = uiState.worldwideResults,
+                    isSearchingWorldwide = uiState.isSearchingWorldwide,
+                    worldwideSearchFailed = uiState.worldwideSearchFailed,
                     selectedStation = uiState.selectedStation,
                     noSearchMatches = uiState.noSearchMatches,
                     onSearchQueryChange = onSearchQueryChange,
@@ -267,7 +271,7 @@ private fun HeroBanner(
         Spacer(modifier = Modifier.height(8.dp))
 
         Text(
-            text = "Real-time NOAA CO-OPS 7-day tide predictions, interactive curve, and daily high/low breakdown.",
+            text = "NOAA CO-OPS tide predictions and water temperature for US stations, plus modeled tides for coastal places worldwide.",
             color = TextSecondary,
             fontSize = 14.sp,
             lineHeight = 20.sp
@@ -313,7 +317,7 @@ private fun StationSelectorBar(
                 Spacer(modifier = Modifier.width(10.dp))
                 Column {
                     Text(
-                        text = "SELECTED NOAA STATION",
+                        text = if (selectedStation?.isGlobal == true) "SELECTED PLACE (WORLDWIDE)" else "SELECTED NOAA STATION",
                         color = TextSecondary,
                         fontSize = 10.sp,
                         letterSpacing = 1.sp
@@ -388,12 +392,15 @@ private fun SummaryMetricsGrid(
             SummaryMetricCard(
                 label = "CURRENT TIDE HEIGHT",
                 value = if (isLoading) "..." else TideFormatters.formatHeight(data.currentValue),
+                caption = TideFormatters.formatDatum(data.datum),
                 accentColor = TideAccentMint,
                 modifier = Modifier.weight(1f)
             )
             SummaryMetricCard(
-                label = "STATION",
-                value = data.station.name,
+                label = "WATER TEMP",
+                value = if (isLoading) "..." else TideFormatters.formatWaterTemp(data.waterTemperature),
+                caption = if (isLoading) null else TideFormatters.formatWaterTempCaption(data.waterTemperature),
+                accentColor = TideLineBlue,
                 modifier = Modifier.weight(1f)
             )
         }
@@ -402,8 +409,9 @@ private fun SummaryMetricsGrid(
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             SummaryMetricCard(
-                label = "FORECAST SPAN",
-                value = "7 days",
+                label = if (data.station.isGlobal) "PLACE" else "STATION",
+                value = data.station.name,
+                caption = data.station.state.ifBlank { null },
                 modifier = Modifier.weight(1f)
             )
             SummaryMetricCard(
@@ -420,6 +428,7 @@ private fun SummaryMetricCard(
     label: String,
     value: String,
     modifier: Modifier = Modifier,
+    caption: String? = null,
     accentColor: Color = TextPrimary
 ) {
     Column(
@@ -444,6 +453,16 @@ private fun SummaryMetricCard(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+        if (caption != null) {
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = caption,
+                color = TextMuted,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
@@ -527,15 +546,31 @@ private fun SectionTitle(title: String) {
 }
 
 @Composable
-private fun FooterAttribution(station: Station) {
+private fun FooterAttribution(data: StationData) {
+    val station = data.station
     val stateLabel = station.state.ifBlank { "the NOAA catalog" }
+    val waterTempNote = when (data.waterTemperature?.source) {
+        WaterTempSource.NOAA_SENSOR -> " Water temperature from the station's NOAA sensor."
+        WaterTempSource.MODEL -> " Water temperature from Open-Meteo's satellite sea surface model."
+        null -> ""
+    }
     Text(
         text = buildAnnotatedString {
-            append("NOAA predictions for station ")
-            withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = TextPrimary)) {
-                append(station.id)
+            if (station.isGlobal) {
+                append("Modeled tides for ")
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = TextPrimary)) {
+                    append(station.formatLabel())
+                }
+                append(" from the Open-Meteo Marine API, measured against mean sea level. ")
+                append("Times are local to the place. Good for planning a beach day, not for navigation.")
+            } else {
+                append("NOAA predictions for station ")
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = TextPrimary)) {
+                    append(station.id)
+                }
+                append(" in $stateLabel. Data source: NOAA CO-OPS predictions API.")
             }
-            append(" in $stateLabel. Data source: NOAA CO-OPS predictions API.")
+            append(waterTempNote)
         },
         color = TextSecondary,
         fontSize = 13.sp,
@@ -601,6 +636,9 @@ private fun LoadingPlaceholder(message: String) {
 private fun StationSearchSheetContent(
     searchQuery: String,
     visibleStations: List<Station>,
+    worldwideResults: List<Station>,
+    isSearchingWorldwide: Boolean,
+    worldwideSearchFailed: Boolean,
     selectedStation: Station?,
     noSearchMatches: Boolean,
     onSearchQueryChange: (String) -> Unit,
@@ -613,7 +651,7 @@ private fun StationSearchSheetContent(
             .padding(horizontal = 16.dp, vertical = 8.dp)
     ) {
         Text(
-            text = "Find a NOAA Station",
+            text = "Find a tide station or place",
             color = TextPrimary,
             fontSize = 20.sp,
             fontWeight = FontWeight.Bold
@@ -626,7 +664,7 @@ private fun StationSearchSheetContent(
             modifier = Modifier.fillMaxWidth(),
             placeholder = {
                 Text(
-                    text = "City, station name, state, or station id",
+                    text = "Station, city, or any coastal town worldwide",
                     color = TextSecondary
                 )
             },
@@ -659,10 +697,18 @@ private fun StationSearchSheetContent(
             )
         )
 
-        if (noSearchMatches) {
+        val hasQuery = searchQuery.trim().isNotEmpty()
+        val showNoaaList = !(hasQuery && noSearchMatches)
+        val nothingFound = hasQuery && noSearchMatches && !isSearchingWorldwide && worldwideResults.isEmpty()
+
+        if (nothingFound) {
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "No matching stations yet. Try a shorter city name or a station id.",
+                text = if (worldwideSearchFailed) {
+                    "No NOAA stations match, and the worldwide search couldn't be reached. Check your connection."
+                } else {
+                    "No matches yet. Try a shorter name, a nearby coastal town, or a station id."
+                },
                 color = WarningAmber,
                 fontSize = 13.sp
             )
@@ -675,52 +721,104 @@ private fun StationSearchSheetContent(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(bottom = 28.dp)
         ) {
-            items(visibleStations, key = { it.id }) { station ->
-                val isSelected = station.id == selectedStation?.id
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(
-                            if (isSelected) TideLineBlue.copy(alpha = 0.16f)
-                            else Color(0x0DFFFFFF)
-                        )
-                        .border(
-                            1.dp,
-                            if (isSelected) TideLineBlue else CardBorder,
-                            RoundedCornerShape(14.dp)
-                        )
-                        .clickable { onSelectStation(station) }
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = station.name,
-                            color = TextPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = buildList {
-                                if (station.state.isNotBlank()) add(station.state)
-                                add("ID: ${station.id}")
-                            }.joinToString(" · "),
-                            color = TextSecondary,
-                            fontSize = 12.sp
-                        )
-                    }
-                    if (isSelected) {
-                        Text(
-                            text = "Active",
-                            color = TideAccentMint,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+            if (showNoaaList && visibleStations.isNotEmpty()) {
+                item(key = "header-noaa") {
+                    SheetSectionHeader(text = if (hasQuery) "NOAA STATIONS" else "RECENT")
+                }
+                items(visibleStations, key = { it.id }) { station ->
+                    StationResultRow(
+                        station = station,
+                        isSelected = station.id == selectedStation?.id,
+                        onClick = { onSelectStation(station) }
+                    )
                 }
             }
+
+            if (hasQuery && (isSearchingWorldwide || worldwideResults.isNotEmpty())) {
+                item(key = "header-world") {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        SheetSectionHeader(text = "WORLDWIDE · MODELED TIDES")
+                        if (isSearchingWorldwide) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(12.dp),
+                                strokeWidth = 1.5.dp,
+                                color = TideLineBlue
+                            )
+                        }
+                    }
+                }
+                items(worldwideResults, key = { it.id }) { place ->
+                    StationResultRow(
+                        station = place,
+                        isSelected = place.id == selectedStation?.id,
+                        onClick = { onSelectStation(place) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SheetSectionHeader(text: String) {
+    Text(
+        text = text,
+        color = TextSecondary,
+        fontSize = 11.sp,
+        letterSpacing = 1.sp,
+        fontWeight = FontWeight.Medium,
+        modifier = Modifier.padding(top = 4.dp)
+    )
+}
+
+@Composable
+private fun StationResultRow(
+    station: Station,
+    isSelected: Boolean,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(
+                if (isSelected) TideLineBlue.copy(alpha = 0.16f)
+                else Color(0x0DFFFFFF)
+            )
+            .border(
+                1.dp,
+                if (isSelected) TideLineBlue else CardBorder,
+                RoundedCornerShape(14.dp)
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = station.name,
+                color = TextPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = buildList {
+                    if (station.state.isNotBlank()) add(station.state)
+                    if (station.isGlobal) add("Worldwide") else add("ID: ${station.id}")
+                }.joinToString(" · "),
+                color = TextSecondary,
+                fontSize = 12.sp
+            )
+        }
+        if (isSelected) {
+            Text(
+                text = "Active",
+                color = TideAccentMint,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold
+            )
         }
     }
 }

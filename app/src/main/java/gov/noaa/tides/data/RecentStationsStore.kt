@@ -2,6 +2,7 @@ package gov.noaa.tides.data
 
 import android.content.Context
 import gov.noaa.tides.model.Station
+import gov.noaa.tides.model.StationSource
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -34,7 +35,9 @@ class RecentStationsStore(context: Context) {
                             name = name,
                             state = state,
                             lat = lat?.takeIf { !it.isNaN() },
-                            lng = lng?.takeIf { !it.isNaN() }
+                            lng = lng?.takeIf { !it.isNaN() },
+                            source = StationSource.fromKey(obj.optString("source", "")),
+                            timeZone = obj.optString("timeZone", "").ifBlank { null }
                         )
                     )
                 }
@@ -64,6 +67,8 @@ class RecentStationsStore(context: Context) {
                 put("state", station.state)
                 if (station.lat != null) put("lat", station.lat)
                 if (station.lng != null) put("lng", station.lng)
+                put("source", station.source.name)
+                station.timeZone?.let { put("timeZone", it) }
             }
             array.put(obj)
         }
